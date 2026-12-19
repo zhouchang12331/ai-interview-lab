@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software" data-radius="soft" data-buttons="tonal" data-ground="sand" data-motion="on">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <meta name="theme-color" content="#161c1a">
+  <meta name="description" content="选择岗位和难度，用 3 至 8 道题练习面试，回看每轮回答和改进建议。">
+  <meta property="og:title" content="面试实验室">
+  <meta property="og:description" content="按岗位和简历练习面试，回看回答和反馈。">
+  <title>模拟面试 · 面试实验室</title>
+  <link rel="icon" href="/assets/icons/audio-lines.svg">
+  <link rel="stylesheet" href="/assets/motion/motion.css">
+  <link rel="stylesheet" href="/styles.css">
+  <script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <!-- software · centred · green-black-bone · host · nav-cards · space · tonal · wordmark · sand · painterly-landscape · liquid-type -->
+  <div class="landscape" aria-hidden="true" data-fx="painterly-landscape"></div>
+  <header class="nav">
+    <a class="skip" href="#content">跳到主要内容</a>
+    <a class="brand" href="/#home"><i style="--icon:url('/assets/icons/audio-lines.svg')" aria-hidden="true"></i>面试实验室</a>
+    <nav aria-label="主导航">
+      <a href="/#home" data-page="home">模拟面试</a>
+      <a href="/#resumes" data-page="resumes">简历库</a>
+      <a href="/#knowledge" data-page="knowledge">知识库</a>
+      <a href="/#history" data-page="history">面试记录</a>
+    </nav>
+    <span id="mode">连接中</span>
+  </header>
+  <div id="notice" role="status" hidden></div>
+  <main id="content" tabindex="-1"><p class="loading">正在加载面试记录…</p></main>
+</body>
+</html>

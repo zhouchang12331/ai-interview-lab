@@ -1,0 +1,40 @@
+spring:
+  config:
+    import: optional:file:./.env[.properties]
+  datasource:
+    url: ${JDBC_URL:jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/${POSTGRES_DB:interview}}
+    username: ${POSTGRES_USER:interview}
+    password: ${POSTGRES_PASSWORD:interview-local}
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
+  ai:
+    model:
+      chat: ${AI_MODE:auto}
+      embedding: none
+      image: none
+      audio:
+        speech: none
+        transcription: none
+      moderation: none
+    openai:
+      api-key: ${OPENAI_API_KEY:}
+      base-url: ${OPENAI_BASE_URL:https://api.openai.com}
+      chat:
+        options:
+          model: ${OPENAI_MODEL:gpt-4o-mini}
+      embedding:
+        options:
+          model: ${OPENAI_EMBEDDING_MODEL:text-embedding-3-small}
+    retry:
+      max-attempts: 2
+server:
+  error:
+    include-message: never
+app:
+  rustfs:
+    endpoint: ${RUSTFS_ENDPOINT:http://localhost:${RUSTFS_PORT:9000}}
+    access-key: ${RUSTFS_ACCESS_KEY:interview-local}
+    secret-key: ${RUSTFS_SECRET_KEY:interview-local-secret}
+    bucket: interview-resumes

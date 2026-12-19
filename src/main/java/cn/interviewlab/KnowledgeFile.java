@@ -1,0 +1,113 @@
+package cn.interviewlab;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.hwpf.extractor.WordExtractor;
+import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
+    record Chunk(int ordinal, String location, String text) {}
+
+    private static final int CHUNK_SIZE = 900;
+    private static final int MAX_CHUNKS = 100;
+    private static final Map<String, String> TYPES = Map.of(
+            "md", "text/markdown", "markdown", "text/markdown", "txt", "text/plain",
+            "pdf", "application/pdf", "doc", "application/msword",
+            "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+
+    static KnowledgeFile read(MultipartFile file) {
+        String original = file.getOriginalFilename();
+        String filename = original == null ? "" : original.replace('\\', '/').strip();
+        filename = filename.substring(filename.lastIndexOf('/') + 1);
+        int dot = filename.lastIndexOf('.');
+        String extension = dot < 1 ? "" : filename.substring(dot + 1).toLowerCase(Locale.ROOT);
+        if (file.isEmpty() || filename.length() > 255 || filename.chars().anyMatch(Character::isISOControl)
+                || !TYPES.containsKey(extension)) {
+            throw invalid("请上传 Markdown、UTF-8 TXT、Word 或 PDF 文件。");
+        }
+
+        List<Chunk> chunks = new ArrayList<>();
+        try {
+            switch (extension) {
+                case "pdf" -> readPdf(file, chunks);
+                case "doc" -> {
+                    try (var input = file.getInputStream(); var extractor = new WordExtractor(input)) {
+                        split(extractor.getText(), "", chunks);
+                    }
+                }
+                case "docx" -> {
+                    try (var input = file.getInputStream();
+                         var extractor = new XWPFWordExtractor(new XWPFDocument(input))) {
+                        split(extractor.getText(), "", chunks);
+                    }
+                }
+                default -> {
+                    var decoded = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(file.getBytes()));
+                    if (decoded.toString().indexOf(0) >= 0) {
+                        throw invalid("Markdown 和 TXT 必须使用 UTF-8 文本。");
+                    }
+                    split(decoded.toString(), "", chunks);
+                }
+            }
+        } catch (ResponseStatusException error) {
+            throw error;
+        } catch (IOException | RuntimeException error) {
+            throw invalid("无法提取文件文本，请检查格式、文件是否加密，以及 PDF 是否包含可选文字。");
+        }
+        if (chunks.isEmpty()) {
+            throw invalid("未提取到文字。扫描版 PDF 需要先做 OCR。");
+        }
+        return new KnowledgeFile(filename, TYPES.get(extension), List.copyOf(chunks));
+    }
+
+    private static void readPdf(MultipartFile file, List<Chunk> chunks) throws IOException {
+        try (var document = Loader.loadPDF(file.getBytes())) {
+            if (document.getNumberOfPages() > 60) {
+                throw invalid("知识文档的 PDF 最多支持 60 页。");
+            }
+            var stripper = new PDFTextStripper();
+            for (int page = 1; page <= document.getNumberOfPages(); page++) {
+                stripper.setStartPage(page);
+                stripper.setEndPage(page);
+                split(stripper.getText(document), "第 " + page + " 页 · ", chunks);
+            }
+        }
+    }
+
+    private static void split(String raw, String location, List<Chunk> chunks) {
+        String text = raw.replace("\uFEFF", "").replace("\u0000", "").strip();
+        for (int start = 0; start < text.length();) {
+            if (chunks.size() == MAX_CHUNKS) {
+                throw invalid("文档文字过多，请拆分为多个文件后上传。");
+            }
+            int end = Math.min(text.length(), start + CHUNK_SIZE);
+            if (end < text.length()) {
+                int boundary = text.lastIndexOf('\n', end - 1);
+                if (boundary > start + CHUNK_SIZE / 2) {
+                    end = boundary + 1;
+                }
+                if (Character.isLowSurrogate(text.charAt(end))) {
+                    end--;
+                }
+            }
+            int ordinal = chunks.size() + 1;
+            chunks.add(new Chunk(ordinal, location + "片段 " + ordinal, text.substring(start, end).strip()));
+            start = end;
+        }
+    }
+
+    private static ResponseStatusException invalid(String message) {
+        return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
+    }
+}

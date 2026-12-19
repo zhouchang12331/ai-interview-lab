@@ -1,0 +1,9 @@
+target/
+.taste-skill/
+.env
+.env.*
+!.env.example
+.idea/
+*.iml
+*.log
+out/
