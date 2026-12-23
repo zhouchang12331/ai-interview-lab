@@ -3,6 +3,7 @@ target/
 .env
 .env.*
 !.env.example
+!.env.rag-eval.example
 .idea/
 *.iml
 *.log

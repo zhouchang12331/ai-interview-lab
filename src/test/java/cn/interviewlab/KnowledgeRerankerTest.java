@@ -18,6 +18,11 @@ class KnowledgeRerankerTest {
         var candidates = List.of(source("a", 1), source("b", 1));
         server.createContext("/rank", exchange -> {
             var request = new ObjectMapper().readTree(exchange.getRequestBody());
+            if (request.path("top_n").asInt() != request.path("documents").size()) {
+                exchange.sendResponseHeaders(400, -1);
+                exchange.close();
+                return;
+            }
             String query = request.path("query").asText();
             if ("timeout".equals(query)) {
                 try (exchange) {

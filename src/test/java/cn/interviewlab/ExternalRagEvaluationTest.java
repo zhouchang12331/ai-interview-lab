@@ -3,6 +3,7 @@ package cn.interviewlab;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.Normalizer;
@@ -23,7 +24,10 @@ import org.springframework.ai.openai.OpenAiEmbeddingModel;
 import org.springframework.ai.openai.OpenAiEmbeddingOptions;
 import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.retry.support.RetryTemplate;
+import org.springframework.web.client.RestClient;
 
 @EnabledIfEnvironmentVariable(named = "RAG_TEST_JDBC_URL", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "RAG_EVAL_CORPUS", matches = ".+")
@@ -39,7 +43,8 @@ class ExternalRagEvaluationTest {
     @JsonIgnoreProperties(ignoreUnknown = true)
     record Anchor(String text) {}
     record Indexed(String id, List<KnowledgeFile.Chunk> chunks) {}
-    record Row(String id, String split, List<String> tags, Map<String, RagEvalMetrics> rankings) {}
+    record Row(String id, String split, List<String> tags, Map<String, RagEvalMetrics> rankings,
+               Map<String, Double> latencyMs, boolean rerankerApplied) {}
 
     @Test
     void evaluatesExistingCorpusUsingConfiguredModels() throws IOException {
@@ -51,12 +56,18 @@ class ExternalRagEvaluationTest {
                 new RagProperties.Rerank(RagTestDatabase.env("RAG_RERANK_URL", ""),
                         RagTestDatabase.env("RAG_RERANK_API_KEY", ""),
                         RagTestDatabase.env("RAG_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
-                        Duration.ofSeconds(2), Duration.ofSeconds(4)));
+                        Duration.parse(RagTestDatabase.env("RAG_EVAL_RERANK_CONNECT_TIMEOUT", "PT2S")),
+                        Duration.parse(RagTestDatabase.env("RAG_EVAL_RERANK_TIMEOUT", "PT4S"))));
+        var embeddingHttp = new JdkClientHttpRequestFactory(
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build());
+        embeddingHttp.setReadTimeout(Duration.ofSeconds(20));
         var embedding = new OpenAiEmbeddingModel(OpenAiApi.builder()
                 .baseUrl(System.getenv("RAG_EVAL_EMBEDDING_URL").replaceFirst("/+$", "").replaceFirst("/v1$", ""))
                 .apiKey(RagTestDatabase.env("RAG_EVAL_EMBEDDING_API_KEY", "local"))
+                .restClientBuilder(RestClient.builder().requestFactory(embeddingHttp))
                 .build(), MetadataMode.NONE, OpenAiEmbeddingOptions.builder()
-                .model(RagTestDatabase.env("RAG_EVAL_EMBEDDING_MODEL", "text-embedding-3-small")).build());
+                .model(RagTestDatabase.env("RAG_EVAL_EMBEDDING_MODEL", "text-embedding-3-small")).build(),
+                RetryTemplate.builder().maxAttempts(1).build());
         var beans = new StaticListableBeanFactory();
         beans.addBean("embeddingModel", embedding);
         var reranker = new KnowledgeReranker(properties, json);
@@ -91,14 +102,26 @@ class ExternalRagEvaluationTest {
                     if (gold.isEmpty()) continue;
                     String history = String.join(" ", sample.history().stream().map(Message::content).toList());
                     String query = KnowledgeRetrievalService.compact(sample.question() + " " + history, 2000);
-                    var candidates = service.candidates(db.scope(sample.fixture()), query, null);
+                    var scope = db.scope(sample.fixture());
+                    TimedVector vector = rows.size() % 2 == 0 ? vector(service, scope, query, properties.vectorTopK()) : null;
+                    long start = System.nanoTime();
+                    var candidates = service.candidates(scope, query, null);
+                    assertThat(candidates.bothChannelsSucceeded()).as("样本 %s 两路检索均成功", sample.id()).isTrue();
                     var fused = candidates.fused().stream().limit(properties.rerankTopK()).map(RrfMerger.Hit::source).toList();
+                    long rerankStart = System.nanoTime();
                     var refined = reranker.rank(query, fused);
+                    long end = System.nanoTime();
+                    if (vector == null) {
+                        vector = vector(service, scope, query, properties.vectorTopK());
+                    }
                     if (refined.applied()) rerankerApplied++;
                     rows.add(new Row(sample.id(), sample.split(), sample.tags(), Map.of(
-                            "vector", RagEvalMetrics.score(candidates.vector(), gold, k),
+                            "vector", RagEvalMetrics.score(vector.sources(), gold, k),
                             "hybrid", RagEvalMetrics.score(fused, gold, k),
-                            "reranked_or_fallback", RagEvalMetrics.score(refined.sources(), gold, k))));
+                            "reranked_or_fallback", RagEvalMetrics.score(refined.sources(), gold, k)),
+                            Map.of("vector", vector.latencyMs(), "hybrid", millis(rerankStart - start),
+                                    "reranked_or_fallback", millis(end - start), "rerank_call", millis(end - rerankStart)),
+                            refined.applied()));
                 }
             } finally {
                 service.stop();
@@ -109,11 +132,17 @@ class ExternalRagEvaluationTest {
         var report = new LinkedHashMap<String, Object>();
         report.put("k", k);
         report.put("embeddingModel", RagTestDatabase.env("RAG_EVAL_EMBEDDING_MODEL", "text-embedding-3-small"));
+        report.put("rerankerModel", properties.rerank().url().isBlank() ? null : properties.rerank().model());
         report.put("rerankerEnabled", !properties.rerank().url().isBlank());
         report.put("rerankerAppliedQueries", rerankerApplied);
         report.put("outOfScopeQueriesExcludedFromRankingMetrics", outOfScope);
         report.put("unmatchedAnchors", unmatched);
         report.put("overall", summarize(rows));
+        report.put("latencyMs", timings(rows, List.of("vector", "hybrid", "reranked_or_fallback")));
+        var reranked = rows.stream().filter(Row::rerankerApplied).toList();
+        if (!reranked.isEmpty()) {
+            report.put("rerankerAppliedLatencyMs", timings(reranked, List.of("reranked_or_fallback", "rerank_call")));
+        }
         for (String split : rows.stream().map(Row::split).distinct().toList()) {
             report.put(split, summarize(rows.stream().filter(row -> row.split().equals(split)).toList()));
         }
@@ -121,10 +150,43 @@ class ExternalRagEvaluationTest {
             report.put("tag:" + tag, summarize(rows.stream().filter(row -> row.tags().contains(tag)).toList()));
         }
         report.put("queries", rows);
-        Path output = Path.of("target", "rag-evaluation", "external.json");
+        Path output = Path.of(RagTestDatabase.env("RAG_EVAL_OUTPUT", "target/rag-evaluation/external.json")).toAbsolutePath();
         Files.createDirectories(output.getParent());
         json.writerWithDefaultPrettyPrinter().writeValue(output.toFile(), report);
         System.out.println("评测报告 " + output + " · " + json.writeValueAsString(report.get("overall")));
+        System.out.println("评测延迟（毫秒） " + json.writeValueAsString(report.get("latencyMs")));
+        if (Boolean.parseBoolean(RagTestDatabase.env("RAG_EVAL_REQUIRE_RERANK", "false"))) {
+            assertThat(unmatched).isEmpty();
+            assertThat(rerankerApplied).as("成功完成重排序的样本数").isEqualTo(rows.size());
+        }
+    }
+
+    private double millis(long nanos) {
+        return nanos / 1_000_000.0;
+    }
+
+    private record TimedVector(List<KnowledgeBase.Source> sources, double latencyMs) {}
+
+    private TimedVector vector(KnowledgeRetrievalService service, KnowledgeRetrievers.Scope scope,
+                               String query, int topK) {
+        long start = System.nanoTime();
+        var results = service.vector(scope, query, topK, null);
+        return new TimedVector(results, millis(System.nanoTime() - start));
+    }
+
+    record Latency(int samples, double p50, double p95) {}
+
+    private Map<String, Latency> timings(List<Row> rows, List<String> strategies) {
+        var result = new LinkedHashMap<String, Latency>();
+        for (String strategy : strategies) {
+            var ordered = rows.stream().map(row -> row.latencyMs().get(strategy)).sorted().toList();
+            result.put(strategy, new Latency(ordered.size(), percentile(ordered, 0.50), percentile(ordered, 0.95)));
+        }
+        return result;
+    }
+
+    static double percentile(List<Double> sorted, double quantile) {
+        return sorted.get((int) Math.ceil(sorted.size() * quantile) - 1);
     }
 
     private Map<String, Indexed> index(Path corpus, RagTestDatabase db, EmbeddingModel embedding) throws IOException {

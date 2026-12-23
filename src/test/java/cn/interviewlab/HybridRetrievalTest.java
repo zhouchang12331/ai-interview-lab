@@ -16,6 +16,13 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 
 class HybridRetrievalTest {
     @Test
+    void usesNearestRankForLatencyPercentiles() {
+        var sorted = java.util.stream.IntStream.rangeClosed(1, 32).mapToDouble(i -> i).boxed().toList();
+        assertThat(ExternalRagEvaluationTest.percentile(sorted, 0.50)).isEqualTo(16);
+        assertThat(ExternalRagEvaluationTest.percentile(sorted, 0.95)).isEqualTo(31);
+    }
+
+    @Test
     void fusionCountsOneVotePerListAndAddsRanksAcrossLists() {
         var a = source("a", 1);
         var b = source("b", 1);

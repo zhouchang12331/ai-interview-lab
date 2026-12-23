@@ -71,7 +71,20 @@ $env:RAG_EVAL_EMBEDDING_MODEL = '实际嵌入模型名'
 mvn '-Dtest=ExternalRagEvaluationTest' test
 ```
 
-使用独立测试库。Embedding 密钥用 `RAG_EVAL_EMBEDDING_API_KEY` 设置。设定 `RAG_RERANK_URL`、模型和密钥后可同时对比真实交叉编码器。原始 JSON 写入 `target/rag-evaluation/external.json`。使用 `node scripts/rag-eval-fixture.mjs` 启动本机可复现的哈希嵌入和词匹配精排接口，可在无模型密钥时验证评测协议及流程。此时将嵌入地址设为 `http://127.0.0.1:18191`，重排序地址设为 `http://127.0.0.1:18191/rerank`。
+使用独立测试库。真模型配置可从 `.env.rag-eval.example` 复制到被 Git 忽略的 `.env.rag-eval`，设置语料目录和两个密钥后，在 PowerShell 加载评测变量：
+
+```powershell
+Get-Content .env.rag-eval | ForEach-Object {
+    if ($_ -match '^(RAG_[A-Z0-9_]+)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    }
+}
+mvn '-Dtest=ExternalRagEvaluationTest' test
+```
+
+评测单独执行纯向量，按样本交替执行纯向量与混合链路的顺序。RRF 和精排复用同一次双路召回，记录三条链路 P50/P95。耗时为本机墙钟时间，含模型网络调用，排除文档建索引和最终聊天生成。报告同时记录成功精排与回退次数，打开 `RAG_EVAL_REQUIRE_RERANK` 时任何缺失引用标签或精排回退都会让验证失败。默认 JSON 写入 `target/rag-evaluation/external.json`，可用 `RAG_EVAL_OUTPUT` 单独指定。
+
+使用 `node scripts/rag-eval-fixture.mjs` 可启动本机的哈希嵌入和词匹配精排接口，以验证评测协议及流程。此时将嵌入地址设为 `http://127.0.0.1:18191`，重排序地址设为 `http://127.0.0.1:18191/rerank`。
 
 ### 实测结果
 

@@ -27,7 +27,8 @@ class KnowledgeReranker {
         this.client = HttpClient.newBuilder().connectTimeout(settings.connectTimeout()).build();
     }
 
-    record Request(String model, String query, List<String> documents) {}
+    record Request(String model, String query, List<String> documents,
+                   @com.fasterxml.jackson.annotation.JsonProperty("top_n") int topN) {}
     record Result(List<KnowledgeBase.Source> sources, boolean applied) {}
     private record Ranked(int index, double score) {}
 
@@ -42,7 +43,7 @@ class KnowledgeReranker {
             if (!settings.apiKey().isBlank()) {
                 request.header("Authorization", "Bearer " + settings.apiKey());
             }
-            var payload = json.writeValueAsString(new Request(settings.model(), query, documents));
+            var payload = json.writeValueAsString(new Request(settings.model(), query, documents, candidates.size()));
             var pending = client.sendAsync(request.POST(HttpRequest.BodyPublishers.ofString(payload)).build(),
                     HttpResponse.BodyHandlers.ofString());
             HttpResponse<String> response;

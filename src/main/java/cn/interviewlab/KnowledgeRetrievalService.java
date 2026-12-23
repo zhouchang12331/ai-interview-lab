@@ -57,7 +57,7 @@ class KnowledgeRetrievalService {
     }
 
     record Candidates(List<KnowledgeBase.Source> vector, List<KnowledgeBase.Source> keyword,
-                      List<RrfMerger.Hit> fused) {}
+                      List<RrfMerger.Hit> fused, boolean bothChannelsSucceeded) {}
 
     Candidates candidates(KnowledgeRetrievers.Scope scope, String query, Double maxDistance) {
         var keywords = CompletableFuture.supplyAsync(() -> {
@@ -65,7 +65,7 @@ class KnowledgeRetrievalService {
                 return retrievers.keyword(scope, query, properties.keywordTopK());
             } catch (RuntimeException failure) {
                 log.warn("RAG 关键词检索失败，继续使用向量结果，异常类型={}", failure.getClass().getSimpleName());
-                return List.<KnowledgeBase.Source>of();
+                return null;
             }
         }, keywordExecutor);
         RuntimeException vectorFailure = null;
@@ -75,7 +75,8 @@ class KnowledgeRetrievalService {
         } catch (RuntimeException failure) {
             vectorFailure = failure;
         }
-        var lexical = keywords.join();
+        var keywordResult = keywords.join();
+        var lexical = keywordResult == null ? List.<KnowledgeBase.Source>of() : keywordResult;
         if (vectorFailure != null) {
             if (lexical.isEmpty()) {
                 throw vectorFailure;
@@ -83,7 +84,8 @@ class KnowledgeRetrievalService {
             log.warn("RAG 向量检索失败，继续使用关键词结果，异常类型={}",
                     vectorFailure.getClass().getSimpleName());
         }
-        return new Candidates(semantic, lexical, RrfMerger.merge(properties.rrfK(), List.of(semantic, lexical)));
+        return new Candidates(semantic, lexical, RrfMerger.merge(properties.rrfK(), List.of(semantic, lexical)),
+                vectorFailure == null && keywordResult != null);
     }
 
     List<KnowledgeBase.Source> vector(KnowledgeRetrievers.Scope scope, String query, int limit, Double maxDistance) {
