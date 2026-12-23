@@ -3,9 +3,11 @@ package cn.interviewlab;
 import java.util.Map;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.core.env.MapPropertySource;
 
 @SpringBootApplication
+@EnableConfigurationProperties(RagProperties.class)
 public class InterviewLab {
     public static void main(String[] args) {
         SpringApplication app = new SpringApplication(InterviewLab.class);

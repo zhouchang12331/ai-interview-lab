@@ -3,12 +3,9 @@ package cn.interviewlab;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
-import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Supplier;
-import org.springframework.ai.embedding.EmbeddingModel;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,22 +22,27 @@ class KnowledgeBase {
 
     record Document(String id, String filename, String topic, String difficulty, OffsetDateTime createdAt,
                     boolean searchable) {}
-    record Source(String documentId, String filename, int ordinal, String location, String excerpt) {}
+    record ChunkId(String documentId, int ordinal) {}
+    record Source(String documentId, String filename, int ordinal, String location, String excerpt) {
+        ChunkId chunkId() {
+            return new ChunkId(documentId, ordinal);
+        }
+    }
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ResumeStorage storage;
-    private final ObjectProvider<EmbeddingModel> embeddings;
+    private final KnowledgeRetrievalService retrieval;
     private final String model;
 
     KnowledgeBase(JdbcTemplate jdbc, TransactionTemplate transaction, ResumeStorage storage,
-                  ObjectProvider<EmbeddingModel> embeddings,
+                  KnowledgeRetrievalService retrieval,
                   @Value("${spring.ai.openai.embedding.base-url}") String baseUrl,
                   @Value("${spring.ai.openai.embedding.options.model}") String model) {
         this.jdbc = jdbc;
         this.transaction = transaction;
         this.storage = storage;
-        this.embeddings = embeddings;
+        this.retrieval = retrieval;
         this.model = baseUrl + "|" + model;
     }
 
@@ -62,7 +64,7 @@ class KnowledgeBase {
     }
 
     Document upload(String owner, String topic, String difficulty, MultipartFile file) {
-        var embeddingModel = requireModel();
+        var embeddingModel = retrieval.requireEmbedding();
         KnowledgeFile source = KnowledgeFile.read(file);
         var chunks = source.chunks();
         List<String> vectors = embed(() -> {
@@ -70,7 +72,7 @@ class KnowledgeBase {
             if (batch.size() != chunks.size()) {
                 throw new IllegalStateException("向量条数与原文片段不一致");
             }
-            return batch.stream().map(this::vector).toList();
+            return batch.stream().map(KnowledgeRetrievalService::serializeVector).toList();
         });
         String id = UUID.randomUUID().toString();
         storage.put(BUCKET, id, file, source.contentType());
@@ -83,9 +85,9 @@ class KnowledgeBase {
                 for (int i = 0; i < chunks.size(); i++) {
                     var chunk = chunks.get(i);
                     jdbc.update("""
-                            INSERT INTO knowledge_chunks (document_id, ordinal, location, content, embedding)
-                            VALUES (?, ?, ?, ?, CAST(? AS vector))
-                            """, id, chunk.ordinal(), chunk.location(), chunk.text(), vectors.get(i));
+                            INSERT INTO knowledge_chunks (document_id, ordinal, location, content, section_path, embedding)
+                            VALUES (?, ?, ?, ?, ?, CAST(? AS vector))
+                            """, id, chunk.ordinal(), chunk.location(), chunk.text(), chunk.section(), vectors.get(i));
                 }
             });
         } catch (RuntimeException error) {
@@ -96,25 +98,12 @@ class KnowledgeBase {
     }
 
     List<Source> search(String owner, String topic, String difficulty, String query) {
-        var embeddingModel = requireModel();
-        Boolean available = jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM knowledge_documents
-                WHERE owner = ? AND topic = ? AND difficulty = ? AND embedding_model = ?)
-                """, Boolean.class, owner, topic, difficulty, model);
-        if (!Boolean.TRUE.equals(available)) {
+        var scope = new KnowledgeRetrievers.Scope(owner, topic, difficulty, model);
+        if (!retrieval.available(scope)) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
                     "没有匹配主题和难度的已索引资料，请先上传知识文档。");
         }
-        String vector = embed(() -> vector(embeddingModel.embed(query)));
-        List<Source> sources = jdbc.query("""
-                SELECT d.id, d.filename, c.ordinal, c.location, c.content
-                FROM knowledge_chunks c JOIN knowledge_documents d ON c.document_id = d.id
-                WHERE d.owner = ? AND d.topic = ? AND d.difficulty = ? AND d.embedding_model = ?
-                  AND vector_dims(c.embedding) = vector_dims(CAST(? AS vector))
-                ORDER BY c.embedding <=> CAST(? AS vector), d.id, c.ordinal
-                FETCH FIRST 8 ROWS ONLY
-                """, (row, index) -> new Source(row.getString("id"), row.getString("filename"), row.getInt("ordinal"),
-                row.getString("location"), row.getString("content")), owner, topic, difficulty, model, vector, vector);
+        var sources = retrieval.retrieve(scope, query, null);
         if (sources.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "没有找到可用于出题的知识片段。");
         }
@@ -122,50 +111,22 @@ class KnowledgeBase {
     }
 
     List<Source> searchForResume(String owner, String difficulty, String resume) {
-        Boolean indexed = jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM knowledge_documents
-                WHERE owner = ? AND difficulty = ? AND embedding_model = ?)
-                """, Boolean.class, owner, difficulty, model);
-        if (!Boolean.TRUE.equals(indexed)) {
+        var scope = new KnowledgeRetrievers.Scope(owner, null, difficulty, model);
+        if (!retrieval.available(scope)) {
             return List.of();
         }
-        int length = Math.min(2000, resume.codePointCount(0, resume.length()));
-        String query = "Java 后端 岗位技能 项目实践 " + resume.substring(0, resume.offsetByCodePoints(0, length));
-        var embeddingModel = requireModel();
-        String vector = embed(() -> vector(embeddingModel.embed(query)));
-        return jdbc.query("""
-                SELECT d.id, d.filename, c.ordinal, c.location, c.content
-                FROM knowledge_chunks c JOIN knowledge_documents d ON c.document_id = d.id
-                WHERE d.owner = ? AND d.difficulty = ? AND d.embedding_model = ?
-                  AND CASE WHEN vector_dims(c.embedding) = vector_dims(CAST(? AS vector))
-                           THEN (c.embedding <=> CAST(? AS vector)) <= 0.65 ELSE false END
-                ORDER BY c.embedding <=> CAST(? AS vector), d.id, c.ordinal
-                FETCH FIRST 6 ROWS ONLY
-                """, (row, index) -> new Source(row.getString("id"), row.getString("filename"), row.getInt("ordinal"),
-                row.getString("location"), row.getString("content")), owner, difficulty, model,
-                vector, vector, vector);
+        String query = "Java 后端 岗位技能 项目实践 " + KnowledgeRetrievalService.compact(resume, 2000);
+        // 简历原文用于原有 Embedding，外部重排序只发送岗位和技术词。
+        return retrieval.retrieve(scope, query, "Java 后端 岗位技能 项目实践 "
+                + InterviewRetrievalQueries.answerHint(resume), 0.65);
     }
 
-    private EmbeddingModel requireModel() {
-        var model = embeddings.getIfAvailable();
-        if (model == null) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "知识库需要配置支持向量嵌入的模型 API。");
+    List<Source> searchForScoring(String owner, String topic, String difficulty, String anchor, String answerContext) {
+        var scope = new KnowledgeRetrievers.Scope(owner, topic, difficulty, model);
+        if (!retrieval.available(scope)) {
+            return List.of();
         }
-        return model;
-    }
-
-    private String vector(float[] values) {
-        boolean nonzero = false;
-        for (float value : values) {
-            if (!Float.isFinite(value)) {
-                throw new IllegalStateException("模型返回了无效向量");
-            }
-            nonzero |= value != 0;
-        }
-        if (!nonzero) {
-            throw new IllegalStateException("模型返回了零向量");
-        }
-        return Arrays.toString(values);
+        return retrieval.retrieve(scope, anchor, anchor + "\n待评估回答片段：" + answerContext, 0.65);
     }
 
     private <T> T embed(Supplier<T> request) {

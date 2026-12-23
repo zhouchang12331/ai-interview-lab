@@ -17,9 +17,11 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
 record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
-    record Chunk(int ordinal, String location, String text) {}
+    record Chunk(int ordinal, String location, String text, String section) {}
 
     private static final int CHUNK_SIZE = 900;
+    private static final int MAX_CHUNK_SIZE = 1100;
+    private static final int OVERLAP = 96;
     private static final int MAX_CHUNKS = 100;
     private static final Map<String, String> TYPES = Map.of(
             "md", "text/markdown", "markdown", "text/markdown", "txt", "text/plain",
@@ -57,7 +59,14 @@ record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
                     if (decoded.toString().indexOf(0) >= 0) {
                         throw invalid("Markdown 和 TXT 必须使用 UTF-8 文本。");
                     }
-                    split(decoded.toString(), "", chunks);
+                    String text = decoded.toString().replace("\uFEFF", "");
+                    if ("txt".equals(extension)) {
+                        split(text, "", chunks);
+                    } else {
+                        for (var section : MarkdownSections.parse(text)) {
+                            split(section.body(), "", section.path(), chunks);
+                        }
+                    }
                 }
             }
         } catch (ResponseStatusException error) {
@@ -86,24 +95,47 @@ record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
     }
 
     private static void split(String raw, String location, List<Chunk> chunks) {
-        String text = raw.replace("\uFEFF", "").replace("\u0000", "").strip();
+        split(raw, location, "", chunks);
+    }
+
+    private static void split(String raw, String location, String section, List<Chunk> chunks) {
+        String text = raw.replace("\uFEFF", "").replace("\u0000", "").replace("\r\n", "\n").replace('\r', '\n').strip();
         for (int start = 0; start < text.length();) {
             if (chunks.size() == MAX_CHUNKS) {
                 throw invalid("文档文字过多，请拆分为多个文件后上传。");
             }
-            int end = Math.min(text.length(), start + CHUNK_SIZE);
+            int end = Math.min(text.length(), start + MAX_CHUNK_SIZE);
+            int next = end;
             if (end < text.length()) {
-                int boundary = text.lastIndexOf('\n', end - 1);
-                if (boundary > start + CHUNK_SIZE / 2) {
-                    end = boundary + 1;
-                }
-                if (Character.isLowSurrogate(text.charAt(end))) {
-                    end--;
+                int paragraph = text.lastIndexOf("\n\n", end - 2);
+                if (paragraph >= start + CHUNK_SIZE / 2) {
+                    end = paragraph;
+                    next = paragraph + 2;
+                } else {
+                    end = Math.min(start + CHUNK_SIZE, end);
+                    int sentence = end;
+                    while (sentence > start + CHUNK_SIZE / 2 && "。！？；\n".indexOf(text.charAt(sentence - 1)) < 0) {
+                        sentence--;
+                    }
+                    if (sentence > start + CHUNK_SIZE / 2) {
+                        end = sentence;
+                    }
+                    if (Character.isLowSurrogate(text.charAt(end))) {
+                        end--;
+                    }
+                    next = end - OVERLAP;
+                    if (Character.isLowSurrogate(text.charAt(next))) {
+                        next--;
+                    }
                 }
             }
             int ordinal = chunks.size() + 1;
-            chunks.add(new Chunk(ordinal, location + "片段 " + ordinal, text.substring(start, end).strip()));
-            start = end;
+            String excerpt = text.substring(start, end).strip();
+            if (!excerpt.isEmpty()) {
+                String content = section.isEmpty() ? excerpt : section + "\n\n" + excerpt;
+                chunks.add(new Chunk(ordinal, location + "片段 " + ordinal, content, section));
+            }
+            start = next;
         }
     }
 

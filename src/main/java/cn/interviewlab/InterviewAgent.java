@@ -1,6 +1,7 @@
 package cn.interviewlab;
 
 import java.util.List;
+import java.util.Map;
 
 interface InterviewAgent {
     record Turn(String question, String answer, KnowledgeBase.Source source, String criteria) {
@@ -24,5 +25,8 @@ interface InterviewAgent {
                 org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "知识库面试需要启用 AI 模式。");
     }
     Report evaluate(Context context);
+    default Report evaluate(Context context, Map<Integer, List<KnowledgeBase.Source>> supplementaryEvidence) {
+        return evaluate(context);
+    }
     Report analyze(String resume);
 }

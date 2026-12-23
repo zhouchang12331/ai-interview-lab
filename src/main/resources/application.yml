@@ -33,6 +33,20 @@ server:
   error:
     include-message: never
 app:
+  rag:
+    hybrid-enabled: ${RAG_HYBRID_ENABLED:true}
+    ann-enabled: ${RAG_ANN_ENABLED:true}
+    vector-top-k: ${RAG_VECTOR_TOP_K:20}
+    keyword-top-k: ${RAG_KEYWORD_TOP_K:20}
+    rrf-k: ${RAG_RRF_K:60}
+    rerank-top-k: ${RAG_RERANK_TOP_K:12}
+    final-top-k: ${RAG_FINAL_TOP_K:6}
+    rerank:
+      url: ${RAG_RERANK_URL:}
+      api-key: ${RAG_RERANK_API_KEY:}
+      model: ${RAG_RERANK_MODEL:BAAI/bge-reranker-v2-m3}
+      connect-timeout: ${RAG_RERANK_CONNECT_TIMEOUT:2s}
+      timeout: ${RAG_RERANK_TIMEOUT:4s}
   rustfs:
     endpoint: ${RUSTFS_ENDPOINT:http://localhost:${RUSTFS_PORT:9000}}
     access-key: ${RUSTFS_ACCESS_KEY:interview-local}

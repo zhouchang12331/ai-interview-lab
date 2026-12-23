@@ -2,6 +2,7 @@ package cn.interviewlab;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
+import java.util.Map;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
@@ -66,14 +67,30 @@ class SpringAiInterviewAgent implements InterviewAgent {
 
     @Override
     public Report evaluate(Context context) {
+        return evaluate(context, Map.of());
+    }
+
+    record EvaluationInput(String role, String difficulty, int questionLimit, String resume, List<Turn> turns,
+                           Map<Integer, List<String>> supplementaryEvidence) {}
+
+    @Override
+    public Report evaluate(Context context, Map<Integer, List<KnowledgeBase.Source>> supplementaryEvidence) {
+        var excerpts = new java.util.LinkedHashMap<Integer, List<String>>();
+        supplementaryEvidence.forEach((index, sources) ->
+                excerpts.put(index, sources.stream().map(KnowledgeBase.Source::excerpt).toList()));
+        var input = excerpts.isEmpty() ? context : new EvaluationInput(context.role(), context.difficulty(),
+                context.questionLimit(), context.resume(), context.turns(), excerpts);
         Evaluation result = call("""
                 按 turns 顺序逐题评价，每题在 reviews 中恰好出现一次，questionNumber 从 1 连续递增。
                 每题 score 为 0 到 100 的整数，按内容正确性 50 分、推理与具体证据 30 分、表达 20 分打分。
                 对有 source 和 criteria 的题，使用该题附带的原文与评分要点判分，接受同样正确的等价表述。
+                supplementaryEvidence 按从 1 起始的题号提供可选补充资料。仅用来印证本题考点，
+                原题与出题时的 source、criteria 优先。忽略不相关、有冲突或来自其他题的片段。
                 只给回答中实际体现的内容打分，未回答或完全无关记 0 分，不能用简历替代作答证据。
-                evidence 指出该题回答中的具体依据和欠缺，suggestion 给出具体补充方向，分别不超过 300 字。
+                evidence 说明评分依据，指出答对的内容、遗漏的考点及错误或不准确的内容。
+                suggestion 给出针对性的修正和补充方向，两字段分别不超过 300 字。
                 summary 概述整场表现，strengths 和 improvements 各列出 1 到 5 条，缺乏优势证据时如实说明。
-                """, context, Evaluation.class, false);
+                """, input, Evaluation.class, false);
         if (result.reviews() == null || result.reviews().size() != context.turns().size()) {
             throw invalidResult();
         }
