@@ -51,7 +51,7 @@ docker compose logs -f app
 
 ## Java 后端知识库
 
-知识库使用向量与关键词混合检索，并支持可选的 HTTP 重排序。[架构、部署配置和评测](docs/hybrid-rag.md)
+知识库使用向量与关键词混合检索，并支持可选的 HTTP 重排序。[架构和部署配置](docs/hybrid-rag.md) · [32 条题的真实模型评测](docs/hybrid-rag.md#真实模型评测)
 
 首次升级执行 `docker compose up -d postgres rustfs`。Compose 使用 PostgreSQL 17 的 pgvector 镜像，沿用现有数据卷，Flyway 启用 `vector` 扩展。自建数据库需预装 pgvector，并允许迁移账号启用扩展。
 
