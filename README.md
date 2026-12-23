@@ -51,6 +51,8 @@ docker compose logs -f app
 
 ## Java 后端知识库
 
+知识库使用向量与关键词混合检索，并支持可选的 HTTP 重排序。[架构、部署配置和评测](docs/hybrid-rag.md)
+
 首次升级执行 `docker compose up -d postgres rustfs`。Compose 使用 PostgreSQL 17 的 pgvector 镜像，沿用现有数据卷，Flyway 启用 `vector` 扩展。自建数据库需预装 pgvector，并允许迁移账号启用扩展。
 
 填写聊天模型配置后，可另设 `OPENAI_EMBEDDING_MODEL`、`OPENAI_EMBEDDING_BASE_URL` 和 `OPENAI_EMBEDDING_API_KEY`。嵌入模型默认用 `text-embedding-3-small`，地址和密钥默认沿用聊天服务。启用知识库需要同时可用的聊天和嵌入 API。更换嵌入地址或模型后，需重新上传资料以建立可检索的索引。
