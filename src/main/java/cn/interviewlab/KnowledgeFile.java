@@ -28,7 +28,7 @@ record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
             "pdf", "application/pdf", "doc", "application/msword",
             "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
 
-    static KnowledgeFile read(MultipartFile file) {
+    static KnowledgeFile validate(MultipartFile file) {
         String original = file.getOriginalFilename();
         String filename = original == null ? "" : original.replace('\\', '/').strip();
         filename = filename.substring(filename.lastIndexOf('/') + 1);
@@ -39,23 +39,36 @@ record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
             throw invalid("请上传 Markdown、UTF-8 TXT、Word 或 PDF 文件。");
         }
 
+        return new KnowledgeFile(filename, TYPES.get(extension), List.of());
+    }
+
+    static KnowledgeFile read(MultipartFile file) {
+        try {
+            return parse(validate(file).filename(), file.getBytes());
+        } catch (IOException error) {
+            throw invalid("无法读取文件。");
+        }
+    }
+
+    static KnowledgeFile parse(String filename, byte[] bytes) {
+        String extension = filename.substring(filename.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
         List<Chunk> chunks = new ArrayList<>();
         try {
             switch (extension) {
-                case "pdf" -> readPdf(file, chunks);
+                case "pdf" -> readPdf(bytes, chunks);
                 case "doc" -> {
-                    try (var input = file.getInputStream(); var extractor = new WordExtractor(input)) {
+                    try (var input = new java.io.ByteArrayInputStream(bytes); var extractor = new WordExtractor(input)) {
                         split(extractor.getText(), "", chunks);
                     }
                 }
                 case "docx" -> {
-                    try (var input = file.getInputStream();
+                    try (var input = new java.io.ByteArrayInputStream(bytes);
                          var extractor = new XWPFWordExtractor(new XWPFDocument(input))) {
                         split(extractor.getText(), "", chunks);
                     }
                 }
                 default -> {
-                    var decoded = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(file.getBytes()));
+                    var decoded = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes));
                     if (decoded.toString().indexOf(0) >= 0) {
                         throw invalid("Markdown 和 TXT 必须使用 UTF-8 文本。");
                     }
@@ -80,8 +93,8 @@ record KnowledgeFile(String filename, String contentType, List<Chunk> chunks) {
         return new KnowledgeFile(filename, TYPES.get(extension), List.copyOf(chunks));
     }
 
-    private static void readPdf(MultipartFile file, List<Chunk> chunks) throws IOException {
-        try (var document = Loader.loadPDF(file.getBytes())) {
+    private static void readPdf(byte[] bytes, List<Chunk> chunks) throws IOException {
+        try (var document = Loader.loadPDF(bytes)) {
             if (document.getNumberOfPages() > 60) {
                 throw invalid("知识文档的 PDF 最多支持 60 页。");
             }

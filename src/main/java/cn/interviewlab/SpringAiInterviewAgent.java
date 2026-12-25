@@ -198,7 +198,7 @@ class SpringAiInterviewAgent implements InterviewAgent {
                 return result;
             }
         } catch (Exception error) {
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型请求失败，请检查模型配置或稍后重试。");
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型请求失败，请检查模型配置或稍后重试。", error);
         }
         throw invalidResult();
     }

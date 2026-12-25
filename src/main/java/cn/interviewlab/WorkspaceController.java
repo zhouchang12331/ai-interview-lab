@@ -8,7 +8,8 @@ import java.util.UUID;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -30,7 +31,7 @@ class WorkspaceController {
     record ResumeView(String id, String filename, Report analysis, OffsetDateTime createdAt) {}
     record TurnView(String question, String answer, KnowledgeBase.Source source) {}
     record InterviewView(String id, String role, String difficulty, int questionLimit, int revision,
-                         List<TurnView> turns, Report report, OffsetDateTime createdAt, String knowledgeTopic) {}
+                         List<TurnView> turns, Report report, OffsetDateTime createdAt, String knowledgeTopic, TaskStore.View task) {}
     record Snapshot(String mode, List<ResumeView> resumes, List<InterviewView> interviews,
                     List<KnowledgeBase.Document> knowledge) {}
     record Start(@NotBlank @Size(max = 100) String role,
@@ -47,9 +48,13 @@ class WorkspaceController {
     private final KnowledgeBase knowledge;
     private final ObjectMapper json;
     private final String mode;
+    private final ReportJob reports;
+    private final TaskStore tasks;
+    private final TransactionTemplate transaction;
 
     WorkspaceController(ResumeMapper resumes, InterviewMapper interviews, ResumeStorage storage,
                         InterviewAgent agent, KnowledgeBase knowledge, ObjectMapper json,
+                        ReportJob reports, TaskStore tasks, TransactionTemplate transaction,
                         @Value("${spring.ai.model.chat}") String mode) {
         this.resumes = resumes;
         this.interviews = interviews;
@@ -58,6 +63,9 @@ class WorkspaceController {
         this.knowledge = knowledge;
         this.json = json;
         this.mode = mode;
+        this.reports = reports;
+        this.tasks = tasks;
+        this.transaction = transaction;
     }
 
     @GetMapping("/workspace")
@@ -141,10 +149,14 @@ class WorkspaceController {
 
     @DeleteMapping("/interviews/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional
     void delete(@RequestAttribute(OWNER) String owner, @PathVariable String id) {
-        int deleted = interviews.delete(new QueryWrapper<Interview>().eq("owner", owner).eq("id", id));
+        int revision = interview(owner, id).revision;
+        tasks.cancelReport(owner, id);
+        int deleted = interviews.delete(new QueryWrapper<Interview>().eq("owner", owner).eq("id", id)
+                .eq("revision", revision));
         if (deleted == 0) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "面试记录不存在。");
+            throw conflict();
         }
     }
 
@@ -152,30 +164,41 @@ class WorkspaceController {
     InterviewView answer(@RequestAttribute(OWNER) String owner, @PathVariable String id,
                          @Valid @RequestBody Answer input) {
         Interview row = interview(owner, id);
+        if (row.revision >= row.questionLimit) {
+            if (sameSubmission(row, input)) return view(row);
+            throw conflict();
+        }
         if (row.revision != input.revision() || row.report != null) {
             throw conflict();
         }
         if (row.knowledgeTopic != null && !"openai".equals(mode)) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "请启用 AI 模式继续知识库面试。");
         }
-        var turns = new ArrayList<>(turns(row));
+        var turns = new ArrayList<>(reports.turns(row));
         int index = turns.size() - 1;
         Turn previous = turns.get(index);
         turns.set(index, new Turn(previous.question(), input.answer().strip(), previous.source(), previous.criteria()));
-        Context context = context(row, List.copyOf(turns));
-        if (turns.size() >= row.questionLimit) {
-            row.report = write(agent.evaluate(context, scoringEvidence(row, turns)));
-        } else {
-            turns.add(nextQuestion(row, context));
-        }
+        boolean last = turns.size() >= row.questionLimit;
+        if (!last) turns.add(nextQuestion(row, context(row, List.copyOf(turns))));
         row.turns = write(turns);
         int revision = row.revision++;
-        int updated = interviews.update(null, new UpdateWrapper<Interview>().eq("owner", owner).eq("id", id)
-                .eq("revision", revision).set("revision", row.revision).set("turns", row.turns).set("report", row.report));
-        if (updated != 1) {
+        boolean updated = Boolean.TRUE.equals(transaction.execute(status -> {
+            int changed = interviews.update(null, new UpdateWrapper<Interview>().eq("owner", owner).eq("id", id)
+                    .eq("revision", revision).set("revision", row.revision).set("turns", row.turns));
+            if (changed == 1 && last) tasks.enqueue(id, owner, TaskStore.Kind.REPORT, row.revision, mode);
+            return changed == 1;
+        }));
+        if (!updated) {
+            Interview current = interview(owner, id);
+            if (last && sameSubmission(current, input)) return view(current);
             throw conflict();
         }
         return view(row);
+    }
+
+    private boolean sameSubmission(Interview row, Answer input) {
+        return row.revision == row.questionLimit && input.revision() == row.revision - 1
+                && input.answer().strip().equals(reports.turns(row).get(row.questionLimit - 1).answer());
     }
 
     private Turn nextQuestion(Interview row, Context context) {
@@ -188,31 +211,6 @@ class WorkspaceController {
         var unused = matches.stream().filter(source -> context.turns().stream()
                 .noneMatch(turn -> turn.source() != null && source.chunkId().equals(turn.source().chunkId()))).toList();
         return agent.askFromKnowledge(context, unused.isEmpty() ? matches : unused);
-    }
-
-    private java.util.Map<Integer, List<KnowledgeBase.Source>> scoringEvidence(Interview row, List<Turn> turns) {
-        var evidence = new java.util.LinkedHashMap<Integer, List<KnowledgeBase.Source>>();
-        if (row.knowledgeTopic == null) {
-            return evidence;
-        }
-        for (int index = 0; index < turns.size(); index++) {
-            Turn turn = turns.get(index);
-            try {
-                var hits = knowledge.searchForScoring(row.owner, row.knowledgeTopic, row.difficulty,
-                        InterviewRetrievalQueries.forScoring(row.knowledgeTopic, turn),
-                        InterviewRetrievalQueries.answerHint(turn.answer()));
-                var supplemental = hits.stream().filter(source -> turn.source() == null
-                        || !source.chunkId().equals(turn.source().chunkId())).limit(2).toList();
-                if (!supplemental.isEmpty()) {
-                    evidence.put(index + 1, supplemental);
-                }
-            } catch (RuntimeException failure) {
-                org.slf4j.LoggerFactory.getLogger(WorkspaceController.class).warn(
-                        "RAG 评分补充检索失败，沿用出题快照，题号={}，异常类型={}", index + 1,
-                        failure.getClass().getSimpleName());
-            }
-        }
-        return evidence;
     }
 
     private Context context(Interview row, List<Turn> turns) {
@@ -246,18 +244,19 @@ class WorkspaceController {
     }
 
     private InterviewView view(Interview row) {
-        var visibleTurns = turns(row).stream().map(turn -> new TurnView(turn.question(), turn.answer(),
-                row.report == null ? null : turn.source())).toList();
-        return new InterviewView(row.id, row.role, row.difficulty, row.questionLimit, row.revision,
-                visibleTurns, readReport(row.report), row.createdAt, row.knowledgeTopic);
-    }
-
-    private List<Turn> turns(Interview row) {
-        try {
-            return json.readValue(row.turns, new TypeReference<List<Turn>>() {});
-        } catch (JsonProcessingException error) {
-            throw new IllegalStateException("无法读取面试记录", error);
+        TaskStore.View task = null;
+        if (row.report == null && row.revision == row.questionLimit) {
+            task = tasks.get(row.owner, row.id);
+            if ("SUCCESS".equals(task.status())) {
+                row = interview(row.owner, row.id);
+                task = null;
+            }
         }
+        boolean showSources = row.report != null;
+        var visibleTurns = reports.turns(row).stream().map(turn -> new TurnView(turn.question(), turn.answer(),
+                showSources ? turn.source() : null)).toList();
+        return new InterviewView(row.id, row.role, row.difficulty, row.questionLimit, row.revision,
+                visibleTurns, readReport(row.report), row.createdAt, row.knowledgeTopic, task);
     }
 
     private Report readReport(String value) {
