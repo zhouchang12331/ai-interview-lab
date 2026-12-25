@@ -29,7 +29,7 @@ class KnowledgeRetrievers {
 
     boolean available(Scope scope) {
         return Boolean.TRUE.equals(jdbc.queryForObject(
-                "SELECT EXISTS(SELECT 1 FROM knowledge_documents d WHERE " + SCOPE + ")",
+                "SELECT EXISTS(SELECT 1 FROM knowledge_documents d JOIN knowledge_chunks c ON d.id=c.document_id WHERE " + SCOPE + ")",
                 params(scope), Boolean.class));
     }
 

@@ -8,7 +8,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 final class RagTestDatabase implements AutoCloseable {
-    private final JdbcTemplate jdbc;
+    final JdbcTemplate jdbc;
     final KnowledgeRetrievers retrievers;
     final String owner = UUID.randomUUID().toString();
 

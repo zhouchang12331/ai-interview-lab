@@ -1,6 +1,13 @@
 spring:
   config:
     import: optional:file:./.env[.properties]
+  data:
+    redis:
+      port: ${REDIS_PORT:16379}
+  task:
+    scheduling:
+      pool:
+        size: 6
   datasource:
     url: ${JDBC_URL:jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/${POSTGRES_DB:interview}}
     username: ${POSTGRES_USER:interview}

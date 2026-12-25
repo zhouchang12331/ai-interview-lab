@@ -57,6 +57,111 @@ function report(value) {
   </article>`;
 }
 
+const taskLabels = { PENDING: '排队中', RUNNING: '处理中', RETRY_WAIT: '等待重试', FAILED: '处理失败' };
+const watchers = new Map();
+
+function taskStatus(task) {
+  const label = task.error && task.status === 'FAILED' ? task.error : taskLabels[task.status];
+  const retry = task.status === 'FAILED'
+    ? `<button type="button" class="btn secondary" data-retry="${escape(task.id)}">重试</button>` : '';
+  return `<span role="status">${escape(label)}</span> ${retry}`;
+}
+
+function watchTasks() {
+  const items = [...state.data.interviews, ...state.data.knowledge];
+  const pending = items.filter(item => item.task && item.task.status !== 'FAILED').slice(0, 3);
+  for (const [id, stop] of watchers) {
+    if (!pending.some(item => item.id === id)) stop();
+  }
+  for (const item of pending) {
+    if (!watchers.has(item.id)) watchTask(item.id);
+  }
+}
+
+function watchTask(id) {
+  let stream;
+  let timer;
+  let refreshing = false;
+  const stop = () => {
+    stream?.close();
+    clearInterval(timer);
+    watchers.delete(id);
+  };
+  watchers.set(id, stop);
+
+  function fallback() {
+    if (watchers.get(id) !== stop) return;
+    timer ??= setInterval(async () => {
+      try {
+        await receive(await api('/tasks/' + id));
+      } catch (error) {
+        if (error.status === 404) {
+          stop();
+          state.data.interviews = state.data.interviews.filter(item => item.id !== id);
+          if (page().name === 'history' || page().id === id) render();
+          watchTasks();
+        }
+      }
+    }, 3000);
+  }
+
+  async function receive(task) {
+    if (watchers.get(id) !== stop || refreshing) return;
+    if (state.busy) return fallback();
+    const interview = state.data.interviews.find(item => item.id === id);
+    const document = state.data.knowledge.find(item => item.id === id);
+    const item = interview || document;
+    if (!item) return stop();
+    if (task.status !== 'SUCCESS' && task.status === item.task?.status) return;
+    refreshing = true;
+    try {
+      if (task.status === 'SUCCESS') {
+        const result = await api(interview ? '/interviews/' + id : '/knowledge/' + id);
+        if (watchers.get(id) !== stop) return;
+        Object.assign(item, result);
+      } else {
+        item.task = task;
+      }
+      if (task.status === 'SUCCESS' || task.status === 'FAILED') stop();
+      const {name, id: current} = page();
+      if (interview && (name === 'history' || (name === 'interview' && current === id))) render();
+      if (document && name === 'knowledge') {
+        const target = content.querySelector(`[data-document-status="${id}"]`);
+        if (target) target.innerHTML = documentStatus(document);
+      }
+      if (name === 'home') {
+        updateKnowledgeTopics();
+        const badge = content.querySelector(`[data-report-status="${id}"]`);
+        if (badge) badge.textContent = interviewStatus(item);
+      }
+      watchTasks();
+    } catch {
+      fallback();
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  if (!window.EventSource) return fallback();
+  stream = new EventSource('/api/tasks/' + id + '/events');
+  stream.onmessage = event => {
+    clearInterval(timer);
+    timer = undefined;
+    void receive(JSON.parse(event.data));
+  };
+  stream.onerror = fallback;
+}
+
+function interviewStatus(item) {
+  if (item.report) return item.report.score + ' 分';
+  return item.task ? taskLabels[item.task.status] : '继续面试';
+}
+
+function documentStatus(doc) {
+  if (doc.task) return taskStatus(doc.task);
+  return doc.searchable ? '可用于出题' : '需用当前模型重新上传';
+}
+
 function historyList(items, allowDelete = false) {
   if (!items.length) return `<div class="empty">${icon('history')}还没有面试记录<a href="#home">开始一次练习</a></div>`;
   return items.map(item => {
@@ -65,7 +170,7 @@ function historyList(items, allowDelete = false) {
     const link = `<a class="row" href="#interview/${id}">
       ${icon('messages-square')}<div><strong>${role}</strong>
       <small>${date(item.createdAt)} · ${item.difficulty} · ${item.revision}/${item.questionLimit} 题</small></div>
-      <span>${item.report ? item.report.score + ' 分' : '继续面试'}</span>${icon('chevron-right')}</a>`;
+      <span data-report-status="${id}">${interviewStatus(item)}</span>${icon('chevron-right')}</a>`;
     return allowDelete ? `<div class="history-record">${link}
       <button type="button" class="delete-record" data-delete-interview="${id}" aria-label="删除 ${role} 的面试记录">删除</button>
     </div>` : link;
@@ -194,7 +299,7 @@ function knowledgePage() {
     <div class="paper"><h2>已上传资料</h2>
       ${documents.length ? documents.map(doc => `<div class="row">
         ${icon('file-text')}<div><strong>${escape(doc.filename)}</strong>
-        <small>${escape(doc.topic)} · ${escape(doc.difficulty)}${doc.searchable ? '' : ' · 需用当前模型重新上传'}</small></div>
+        <small>${escape(doc.topic)} · ${escape(doc.difficulty)} · <span data-document-status="${escape(doc.id)}">${documentStatus(doc)}</span></small></div>
         <a href="/api/knowledge/${escape(doc.id)}/file" download aria-label="下载 ${escape(doc.filename)}">${icon('download')}</a>
       </div>`).join('') : '<p class="knowledge-status">还没有知识资料。</p>'}</div>`;
 }
@@ -220,8 +325,10 @@ function interview(item) {
   const answered = item.turns.filter(turn => turn.answer !== null);
   const current = item.turns.at(-1);
   return `<a class="back" href="#history">${icon('arrow-left')} 面试记录</a>
-    <div class="section-title"><h1>${escape(item.role)}</h1><span>${item.difficulty} · ${item.report ? '已完成' : '第 ' + item.turns.length + ' / ' + item.questionLimit + ' 题'}</span></div>
-    ${item.report ? report(item.report) : `<form id="answer-form" class="paper">
+    <div class="section-title"><h1>${escape(item.role)}</h1><span>${item.difficulty} · ${item.report ? '已完成' : item.task ? '已提交' : '第 ' + item.turns.length + ' / ' + item.questionLimit + ' 题'}</span></div>
+    ${item.report ? report(item.report) : item.task ? `<div class="paper">
+      <h2>面试报告</h2>${taskStatus(item.task)}
+      <p>回答已保存，可稍后从面试记录查看报告。</p></div>` : `<form id="answer-form" class="paper">
       <progress value="${answered.length}" max="${item.questionLimit}" aria-label="已回答题数"></progress>
       <h2>${escape(current.question)}</h2>
       <label for="answer">我的回答</label>
@@ -267,6 +374,7 @@ function render({ focus = false } = {}) {
     window.scrollTo(0, 0);
   }
   setBusy(state.busy);
+  watchTasks();
 }
 
 function setBusy(busy) {
@@ -431,7 +539,7 @@ content.addEventListener('submit', event => {
     assessment.entries.unshift(result.entry);
     assessment.current = result;
   });
-  if (form.id === 'knowledge-form') run('正在提取文字并建立索引…', async () => {
+  if (form.id === 'knowledge-form') run('正在上传资料…', async () => {
     const document = await api('/knowledge', { method: 'POST', body: data });
     state.data.knowledge = [document, ...(state.data.knowledge ?? [])];
   });
@@ -461,6 +569,14 @@ content.addEventListener('submit', event => {
 });
 
 content.addEventListener('click', event => {
+  const retry = event.target.closest('[data-retry]');
+  if (retry) {
+    const id = retry.dataset.retry;
+    return run('正在重新提交…', async () => {
+      const item = [...state.data.interviews, ...state.data.knowledge].find(entry => entry.id === id);
+      item.task = await api('/tasks/' + id + '/retry', {method: 'POST'});
+    });
+  }
   const deletion = event.target.closest('[data-delete-interview]');
   if (deletion) {
     const id = deletion.dataset.deleteInterview;

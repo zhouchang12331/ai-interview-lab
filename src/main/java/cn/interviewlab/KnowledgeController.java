@@ -38,6 +38,11 @@ class KnowledgeController {
         return knowledge.upload(owner, topic, difficulty, file);
     }
 
+    @GetMapping("/{id}")
+    KnowledgeBase.Document detail(@RequestAttribute(OWNER) String owner, @PathVariable String id) {
+        return knowledge.get(owner, id);
+    }
+
     @GetMapping("/{id}/file")
     ResponseEntity<byte[]> download(@RequestAttribute(OWNER) String owner, @PathVariable String id) {
         var document = knowledge.get(owner, id);
